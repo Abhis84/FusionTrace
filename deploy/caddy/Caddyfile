@@ -1,0 +1,26 @@
+# FusionTrace Production Reverse Proxy (Caddy)
+# Enforces request-body size limit before FastAPI multipart parsing.
+
+fusiontrace.example.org {
+    request_body {
+        max_size 10GB
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        root * /var/www/fusiontrace/dist
+        try_files {path} /index.html
+        file_server
+    }
+}
