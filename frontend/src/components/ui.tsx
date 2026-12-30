@@ -1,9 +1,11 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react'
+import { forwardRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
 import { cn } from './utils'
 
-export function Button({ className, variant = 'primary', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger' }) {
-  return <button className={cn('ft-button', `ft-button-${variant}`, className)} {...props} />
-}
+export const Button = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger' }>(
+  function Button({ className, variant = 'primary', ...props }, ref) {
+    return <button ref={ref} className={cn('ft-button', `ft-button-${variant}`, className)} {...props} />
+  },
+)
 
 export function Card({ className, ...props }: HTMLAttributes<HTMLElement>) {
   return <section className={cn('ft-card', className)} {...props} />

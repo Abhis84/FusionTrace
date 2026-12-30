@@ -1,3 +1,4 @@
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 import csv
 import io
@@ -7,6 +8,7 @@ import hmac
 import os
 import logging
 import shutil
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +27,7 @@ from .database import SessionLocal, get_db
 from .models import AnalysisJob, Artifact, AuditLog, AuthSession, BackgroundJob, Case, CaseMember, CaseNote, CopilotExchange, CorrelationLink, CustodyAnchor, CustodyEvent, Evidence, ForensicReport, IncidentReconstruction, IntegrityCheck, MLModel, MLPrediction, Role, User
 from .schemas import (
     AnalysisRequestInput, AssignUserInput, CaseCreate, CaseListItem, CaseNoteInput, CaseOutput, CaseUpdate,
-    CopilotQueryInput, DashboardOutput, EvidenceTransferInput, LoginInput, MLPredictCustomInput, MLTrainInput, RegisterInput, ReportCreateInput, TokenOutput, UserOutput,
+    CopilotQueryInput, DashboardOutput, EvidenceTransferInput, LoginInput, MLPredictCustomInput, MLTrainInput, PasswordChangeInput, ProfileUpdateInput, RegisterInput, ReportCreateInput, TokenOutput, UserOutput,
 )
 from .security import create_download_ticket, create_token, hash_password, read_download_ticket, read_token, verify_password
 from .evidence_jobs import get_job, recover_interrupted_jobs, start_verify_job
@@ -98,19 +100,73 @@ bearer = HTTPBearer(auto_error=False)
 CASE_STATUSES = {"New", "In Progress", "Under Analysis", "Review Required", "Completed", "Archived"}
 PRIORITIES = {"Low", "Medium", "High", "Critical"}
 
+_rate_lock = threading.Lock()
+_rate_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_RATE_LIMITS = {
+    "/api/v1/auth/login": (25, 60.0),
+    "/api/v1/auth/register": (20, 60.0),
+}
+
+
+def reset_rate_limits() -> None:
+    with _rate_lock:
+        _rate_buckets.clear()
+
+
+def _check_rate_limit(client_ip: str, path: str) -> int | None:
+    rule = _RATE_LIMITS.get(path)
+    if not rule:
+        return None
+    limit, window = rule
+    now = time.monotonic()
+    key = (client_ip, path)
+    with _rate_lock:
+        bucket = _rate_buckets[key]
+        while bucket and now - bucket[0] >= window:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            retry_after = max(1, int(window - (now - bucket[0])) + 1)
+            return retry_after
+        bucket.append(now)
+    return None
+
+
+def _apply_security_headers(response: Response, request: Request) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("X-XSS-Protection", "0")
+    if request.url.scheme == "https" or get_settings().environment == "production":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID", str(uuid4()))[:80]
+    if request.method == "POST" and request.url.path in _RATE_LIMITS:
+        client_ip = request.client.host if request.client else "unknown"
+        retry_after = _check_rate_limit(client_ip, request.url.path)
+        if retry_after is not None:
+            resp = JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after), "X-Request-ID": request_id},
+                content={"detail": f"Too many attempts. Please wait {retry_after} seconds and try again.", "request_id": request_id},
+            )
+            _apply_security_headers(resp, request)
+            return resp
     if request.method == "POST" and request.url.path.endswith("/evidence"):
         cl = request.headers.get("content-length")
         if cl and cl.isdigit():
             max_body = get_settings().max_upload_bytes + (25 * 1024 * 1024)
             if int(cl) > max_body:
-                return JSONResponse(status_code=413, content={"detail": "Upload request body exceeds the configured limit", "request_id": request_id})
+                resp = JSONResponse(status_code=413, content={"detail": "Upload request body exceeds the configured limit", "request_id": request_id})
+                _apply_security_headers(resp, request)
+                return resp
     start = time.monotonic()
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
+    _apply_security_headers(response, request)
     logger.info("request_complete", extra={"request_id": request_id, "method": request.method, "status": response.status_code, "duration_ms": round((time.monotonic() - start) * 1000, 2)})
     return response
 
@@ -261,6 +317,113 @@ async def logout(credentials: HTTPAuthorizationCredentials | None = Depends(bear
 @app.get("/api/v1/auth/me", response_model=UserOutput)
 async def me(user: User = Depends(get_current_user)) -> User:
     return user
+
+
+@app.patch("/api/v1/auth/profile", response_model=UserOutput)
+async def update_profile(payload: ProfileUpdateInput, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> User:
+    cleaned = payload.full_name.strip()
+    if not cleaned:
+        raise HTTPException(422, "Full name cannot be blank")
+    user.full_name = cleaned
+    add_audit(db, "auth.profile_updated", user, object_type="user", object_id=user.id)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.post("/api/v1/auth/change-password")
+async def change_password(
+    payload: PasswordChangeInput,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    if not verify_password(payload.current_password, user.password_hash):
+        add_audit(db, "auth.password_change_failed", user, object_type="user", object_id=user.id)
+        db.commit()
+        raise HTTPException(400, "Current password is incorrect")
+    if payload.new_password == payload.current_password:
+        raise HTTPException(422, "New password must be different from the current password")
+    user.password_hash = hash_password(payload.new_password)
+    current_jti = read_token(credentials.credentials)["jti"] if credentials else None
+    revoked_sessions = 0
+    for sess in db.scalars(select(AuthSession).where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))).all():
+        if sess.id != current_jti:
+            sess.revoked_at = datetime.now(timezone.utc)
+            revoked_sessions += 1
+    add_audit(db, "auth.password_changed", user, object_type="user", object_id=user.id, details={"other_sessions_revoked": revoked_sessions})
+    db.commit()
+    return {"changed": True, "other_sessions_revoked": revoked_sessions}
+
+
+@app.get("/api/v1/search")
+async def global_search(
+    q: str = Query(default="", max_length=120),
+    limit: int = Query(default=6, ge=1, le=20),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    term = q.strip()
+    if len(term) < 2:
+        return {"query": term, "cases": [], "evidence": [], "artifacts": []}
+    pattern = f"%{term}%"
+    visible_case_ids = select(case_query_for(user).subquery().c.id)
+
+    case_rows = db.scalars(
+        case_query_for(user)
+        .where(or_(Case.case_number.ilike(pattern), Case.title.ilike(pattern), Case.description.ilike(pattern)))
+        .order_by(Case.updated_at.desc())
+        .limit(limit)
+    ).all()
+    ev_rows = db.scalars(
+        select(Evidence)
+        .where(
+            Evidence.case_id.in_(visible_case_ids),
+            or_(Evidence.original_filename.ilike(pattern), Evidence.evidence_type.ilike(pattern), Evidence.sha256.ilike(pattern), Evidence.source_info.ilike(pattern)),
+        )
+        .order_by(Evidence.created_at.desc())
+        .limit(limit)
+    ).all()
+    art_rows = db.scalars(
+        select(Artifact)
+        .where(
+            Artifact.case_id.in_(visible_case_ids),
+            or_(Artifact.file_path.ilike(pattern), Artifact.ip_address.ilike(pattern), Artifact.artifact_type.ilike(pattern), Artifact.hash_value.ilike(pattern), Artifact.source_reference.ilike(pattern)),
+        )
+        .order_by(Artifact.created_at.desc())
+        .limit(limit)
+    ).all()
+    return {
+        "query": term,
+        "cases": [{"id": c.id, "case_number": c.case_number, "title": c.title, "status": c.status, "priority": c.priority} for c in case_rows],
+        "evidence": [{"id": e.id, "case_id": e.case_id, "filename": e.original_filename, "evidence_type": e.evidence_type, "verification_status": e.verification_status} for e in ev_rows],
+        "artifacts": [{"id": a.id, "case_id": a.case_id, "evidence_id": a.evidence_id, "artifact_type": a.artifact_type, "source_type": a.source_type, "label": a.file_path or a.ip_address or a.source_reference} for a in art_rows],
+    }
+
+
+@app.get("/api/v1/activity")
+async def user_activity(
+    limit: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[dict]:
+    query = select(AuditLog).options(joinedload(AuditLog.actor))
+    if user.role != "administrator":
+        visible_case_ids = select(case_query_for(user).subquery().c.id)
+        query = query.where(or_(AuditLog.actor_id == user.id, AuditLog.case_id.in_(visible_case_ids)))
+    rows = db.scalars(query.order_by(AuditLog.created_at.desc()).limit(limit)).all()
+    return [
+        {
+            "id": r.id,
+            "action": r.action,
+            "actor_name": r.actor.full_name if r.actor else "System",
+            "case_id": r.case_id,
+            "object_type": r.object_type,
+            "object_id": r.object_id,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
 
 
 @app.get("/api/v1/users", response_model=list[UserOutput])
@@ -996,6 +1159,162 @@ async def download_recovered_zip(
     add_audit(db, "evidence.exported", user, case, "evidence", item.id, {"recovery_id": safe_rid})
     db.commit()
     return await stream_file(zip_path, f"recovered-{item.id[:8]}-{safe_rid[:8]}.zip", "application/zip")
+
+
+@app.post("/api/v1/forensics/network/{evidence_id}/decrypt", status_code=201)
+async def decrypt_network_payloads(
+    evidence_id: str,
+    keylog_file: UploadFile | None = File(default=None),
+    keylog_text: str = Form(default=""),
+    rsa_key_file: UploadFile | None = File(default=None),
+    rsa_password: str = Form(default=""),
+    max_packets: int = Form(default=5000),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """
+    Extract cleartext payloads and decrypt TLS payloads ONLY when authorized key material
+    (SSLKEYLOGFILE or PEM RSA private key) is supplied. Keys are never stored or logged.
+    """
+    item = db.get(Evidence, evidence_id)
+    if not item:
+        raise HTTPException(404, "Evidence not found")
+    case = require_case(db, item.case_id, user)
+    if item.evidence_type not in {"pcap", "pcapng"}:
+        raise HTTPException(422, "Payload inspection/decryption requires a PCAP or PCAPNG evidence file.")
+    adapter = get_engine("network")
+    if not adapter:
+        raise HTTPException(503, "Network forensics engine unavailable")
+
+    source_ref = item.working_copy_ref or item.storage_ref
+    source_path = evidence_path(source_ref)
+    if not source_path.is_file():
+        raise HTTPException(410, "Evidence capture file is unavailable")
+
+    combined_keylog = ""
+    if keylog_file is not None and keylog_file.filename:
+        raw_kl = await keylog_file.read(2 * 1024 * 1024 + 1)
+        await keylog_file.close()
+        if len(raw_kl) > 2 * 1024 * 1024:
+            raise HTTPException(413, "SSLKEYLOGFILE exceeds 2 MiB limit.")
+        combined_keylog += raw_kl.decode("utf-8", errors="replace") + "\n"
+    if keylog_text.strip():
+        if len(keylog_text.encode("utf-8")) > 256 * 1024:
+            raise HTTPException(413, "Pasted key log text exceeds 256 KiB limit.")
+        combined_keylog += keylog_text
+
+    rsa_bytes: bytes | None = None
+    if rsa_key_file is not None and rsa_key_file.filename:
+        rsa_bytes = await rsa_key_file.read(64 * 1024 + 1)
+        await rsa_key_file.close()
+        if len(rsa_bytes) > 64 * 1024:
+            raise HTTPException(413, "RSA private key file exceeds 64 KiB limit.")
+
+    try:
+        res = adapter.extract_payloads(
+            case_id=case.id,
+            evidence_id=item.id,
+            path=source_path,
+            keylog_text=combined_keylog or None,
+            rsa_key_bytes=rsa_bytes or None,
+            rsa_password=rsa_password,
+            max_packets=max_packets,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    finally:
+        # Help discard transient key strings/bytes from local references promptly.
+        combined_keylog = ""
+        rsa_bytes = None
+
+    now = datetime.now(timezone.utc)
+    job = AnalysisJob(
+        id=str(uuid4()),
+        case_id=case.id,
+        evidence_id=item.id,
+        engine="network",
+        status="completed",
+        progress=100,
+        stage="Payload inspection complete",
+        parameters={
+            "mode": "payload_decryption",
+            "key_mode": res["key_mode"],
+            "key_fingerprints": res["key_fingerprints"],
+            "max_packets": max(100, min(int(max_packets), 50000)),
+        },
+        summary={
+            "decryption_status": res["decryption_status"],
+            "encrypted_payload_decrypted": res["encrypted_payload_decrypted"],
+            "tls_frames_seen": res["tls_frames_seen"],
+            "decrypted_frame_count": res["decrypted_frame_count"],
+            "decrypted_streams_count": res["decrypted_streams_count"],
+            "cleartext_payload_count": res["cleartext_payload_count"],
+            "total_artifacts": len(res["artifacts"]),
+        },
+        warnings=res["warnings"],
+        requested_by=user.id,
+        started_at=now,
+        completed_at=now,
+    )
+    db.add(job)
+    db.flush()
+    for rec in res["artifacts"]:
+        db.add(Artifact(
+            id=rec.id,
+            case_id=rec.case_id,
+            evidence_id=rec.evidence_id,
+            job_id=job.id,
+            artifact_type=rec.artifact_type,
+            source_type=rec.source_type,
+            timestamp=rec.timestamp,
+            original_timestamp=rec.original_timestamp,
+            normalized_utc_timestamp=rec.normalized_utc_timestamp,
+            file_path=rec.file_path,
+            hash_value=rec.hash_value,
+            process_id=rec.process_id,
+            ip_address=rec.ip_address,
+            extraction_tool=rec.extraction_tool,
+            extraction_method=rec.extraction_method,
+            source_reference=rec.source_reference,
+            raw_metadata=rec.raw_metadata,
+        ))
+    item.analysis_status = "Analyzed"
+    custody_event(db, item, user.id, "network.payload_inspection", {
+        "job_id": job.id,
+        "key_mode": res["key_mode"],
+        "key_fingerprints": res["key_fingerprints"],
+        "decryption_status": res["decryption_status"],
+        "decrypted_frame_count": res["decrypted_frame_count"],
+        "decrypted_streams_count": res["decrypted_streams_count"],
+        "cleartext_payload_count": res["cleartext_payload_count"],
+        "key_material_stored": False,
+    })
+    add_audit(db, "network.payload_inspection", user, case, "analysis_job", job.id, {
+        "evidence_id": item.id,
+        "key_mode": res["key_mode"],
+        "decryption_status": res["decryption_status"],
+        "decrypted_frame_count": res["decrypted_frame_count"],
+        "cleartext_payload_count": res["cleartext_payload_count"],
+    })
+    db.commit()
+    return {
+        "job_id": job.id,
+        "evidence_id": item.id,
+        "decryption_status": res["decryption_status"],
+        "encrypted_payload_decrypted": res["encrypted_payload_decrypted"],
+        "key_mode": res["key_mode"],
+        "key_fingerprints": res["key_fingerprints"],
+        "tls_frames_seen": res["tls_frames_seen"],
+        "decrypted_frame_count": res["decrypted_frame_count"],
+        "decrypted_streams_count": res["decrypted_streams_count"],
+        "cleartext_payload_count": res["cleartext_payload_count"],
+        "payloads": res["payloads"],
+        "decrypted_streams": res["decrypted_streams"],
+        "warnings": res["warnings"],
+        "artifacts_created": len(res["artifacts"]),
+    }
 
 
 def _artifact_query(user: User, case_id: str | None, evidence_id: str | None, job_id: str | None, source_type: str | None, artifact_type: str | None, q: str):

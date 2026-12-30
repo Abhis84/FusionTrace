@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, FileBarChart, FileText } from 'lucide-react'
 import { request, type CaseListItem } from '../api'
+import { useToast } from '../components/feedback'
 import { Badge, Button, Card, ErrorState, LoadingState, PageHeading } from '../components/ui'
 import { formatDateTime } from '../components/utils'
 
@@ -16,6 +17,7 @@ function formatBytes(v: number) { return v < 1024 ? `${v} B` : `${(v / 1024).toF
 
 export function ReportsPage() {
   const client = useQueryClient()
+  const toast = useToast()
   const [caseId, setCaseId] = useState('')
   const [title, setTitle] = useState('')
   const [msg, setMsg] = useState('')
@@ -53,7 +55,7 @@ export function ReportsPage() {
       anchor.click()
       URL.revokeObjectURL(url)
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : 'Download failed')
+      toast.error(error instanceof Error ? error.message : 'Download failed')
     }
   }
 

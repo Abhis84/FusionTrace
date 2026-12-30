@@ -3,6 +3,7 @@ import { Navigate, Route, Routes } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Fingerprint } from 'lucide-react'
 import { ApiError, request, type User } from './api'
+import { NotFoundPage } from './components/ErrorBoundary'
 import { ErrorState, LoadingState } from './components/ui'
 import { AuthPage } from './pages/AuthPages'
 import { useSession } from './session'
@@ -53,7 +54,7 @@ function ProtectedWorkspace() {
     <Route path="reports" element={<ReportsPage />} />
     <Route path="audit" element={<AuditLogsPage />} />
     <Route path="settings" element={<SettingsPage />} />
-    <Route path="*" element={<Navigate to="/dashboard" replace />} />
+    <Route path="*" element={<NotFoundPage />} />
   </Route></Routes></Suspense>
 }
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -20,6 +22,19 @@ from .base import (
 
 SUSPICIOUS_PORTS = {4444, 5555, 6667, 1337, 31337, 8443, 9001}
 SUSPICIOUS_UA_RE = re.compile(r"(curl|wget|python-requests|powershell|sqlmap|nmap|nikto|metasploit)", re.I)
+VALID_KEYLOG_LABELS = frozenset({
+    "CLIENT_RANDOM",
+    "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+    "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+    "CLIENT_TRAFFIC_SECRET_0",
+    "SERVER_TRAFFIC_SECRET_0",
+    "EXPORTER_SECRET",
+    "EARLY_EXPORTER_SECRET",
+    "CLIENT_EARLY_TRAFFIC_SECRET",
+    "RSA",
+})
+HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{16,1024}$")
+PEM_KEY_HEADER_RE = re.compile(r"-----BEGIN (RSA |ENCRYPTED )?PRIVATE KEY-----")
 
 
 class NetworkForensicsAdapter(ForensicAdapter):
@@ -433,3 +448,328 @@ class NetworkForensicsAdapter(ForensicAdapter):
                 cols = line.split("\t")
                 rows.append({fields[i]: cols[i] if i < len(cols) else "" for i in range(len(fields))})
         return rows
+
+    @staticmethod
+    def _validate_keylog(text: str) -> list[str]:
+        """Validate NSS SSLKEYLOGFILE format strictly and return accepted lines."""
+        valid: list[str] = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) != 3 or parts[0] not in VALID_KEYLOG_LABELS:
+                continue
+            if HEX_TOKEN_RE.match(parts[1]) and HEX_TOKEN_RE.match(parts[2]):
+                valid.append(" ".join(parts))
+        if not valid:
+            raise ValueError(
+                "No valid NSS SSLKEYLOGFILE entries found. Expected lines such as "
+                "'CLIENT_RANDOM <hex> <hex>' or 'CLIENT_TRAFFIC_SECRET_0 <hex> <hex>'."
+            )
+        return valid
+
+    @staticmethod
+    def _decode_hex_preview(hex_str: str, max_bytes: int = 4096) -> tuple[str, bool]:
+        """Convert tshark colon-separated or plain hex bytes into a safe readable preview."""
+        clean = hex_str.replace(":", "").replace(",", "").strip()
+        if not clean:
+            return "", False
+        if len(clean) > max_bytes * 2:
+            clean = clean[: max_bytes * 2]
+        if len(clean) % 2 == 1:
+            clean = clean[:-1]
+        try:
+            raw = bytes.fromhex(clean)
+        except ValueError:
+            return "", False
+        printable = sum(1 for b in raw if 32 <= b <= 126 or b in (9, 10, 13))
+        if raw and (printable / len(raw)) >= 0.72:
+            return raw.decode("utf-8", errors="replace"), True
+        return raw[:256].hex(), False
+
+    def extract_payloads(
+        self,
+        case_id: str,
+        evidence_id: str,
+        path: Path,
+        keylog_text: str | None = None,
+        rsa_key_bytes: bytes | None = None,
+        rsa_password: str = "",
+        max_packets: int = 5000,
+        max_payloads: int = 120,
+    ) -> dict:
+        """
+        Extract cleartext application payloads and decrypt TLS payloads ONLY when
+        the investigator supplies authorized key material (SSLKEYLOGFILE or RSA private key).
+        Key material is written only to a 0o600 temp file and deleted immediately.
+        """
+        deps = self.check_dependencies()
+        if not deps["available"]:
+            raise RuntimeError(f"tshark is not installed on this host. {self.install_hint}")
+
+        cap = max(100, min(int(max_packets), 50000))
+        validated_lines: list[str] = []
+        key_fingerprints: dict[str, str] = {}
+        key_mode = "none"
+        warnings: list[str] = []
+
+        if keylog_text and keylog_text.strip():
+            validated_lines = self._validate_keylog(keylog_text)
+            key_fingerprints["keylog_sha256"] = hashlib.sha256("\n".join(validated_lines).encode("utf-8")).hexdigest()[:16]
+            key_fingerprints["keylog_entries"] = str(len(validated_lines))
+            key_mode = "sslkeylogfile"
+
+        if rsa_key_bytes:
+            header_text = rsa_key_bytes[:1024].decode("utf-8", errors="ignore")
+            if not PEM_KEY_HEADER_RE.search(header_text):
+                raise ValueError("RSA key file must be a valid PEM private key ('-----BEGIN ... PRIVATE KEY-----').")
+            if any(ch in rsa_password for ch in ('"', "\n", "\r", "\\")):
+                raise ValueError("RSA key password contains unsupported control characters.")
+            key_fingerprints["rsa_key_sha256"] = hashlib.sha256(rsa_key_bytes).hexdigest()[:16]
+            key_mode = "sslkeylogfile+rsa_key" if validated_lines else "rsa_key"
+
+        fields = [
+            "frame.number", "frame.time_epoch", "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
+            "tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
+            "_ws.col.Protocol", "_ws.col.Info",
+            "tls.record.content_type", "tls.app_data_proto",
+            "http.request.method", "http.host", "http.request.uri", "http.response.code",
+            "http.content_type", "http.file_data",
+            "http2.headers.method", "http2.headers.path", "http2.headers.status", "http2.data.data",
+            "tcp.payload", "data.data",
+        ]
+
+        with tempfile.TemporaryDirectory() as key_dir:
+            argv = ["tshark", "-r", str(path), "-c", str(cap)]
+            if validated_lines:
+                kpath = Path(key_dir) / "keys.log"
+                kpath.write_text("\n".join(validated_lines) + "\n", encoding="utf-8")
+                os.chmod(kpath, 0o600)
+                argv.extend(["-o", f"tls.keylog_file:{kpath}"])
+            if rsa_key_bytes:
+                rpath = Path(key_dir) / "server.key"
+                rpath.write_bytes(rsa_key_bytes)
+                os.chmod(rpath, 0o600)
+                argv.extend(["-o", f'uat:rsa_keys:"{rpath}","{rsa_password}"'])
+
+            argv.extend(["-T", "fields", "-E", "separator=\t", "-E", "quote=n"])
+            for f in fields:
+                argv.extend(["-e", f])
+
+            rc, out, err = safe_run(argv, timeout=120)
+            if rc != 0:
+                stderr_msg = err.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"tshark payload extraction failed: {stderr_msg[:350]}")
+
+            # Collect reassembled decrypted TLS stream transcripts when key material is supplied.
+            decrypted_streams: list[dict] = []
+            if key_mode != "none":
+                s_argv = ["tshark", "-r", str(path), "-c", str(cap)]
+                if validated_lines:
+                    s_argv.extend(["-o", f"tls.keylog_file:{Path(key_dir) / 'keys.log'}"])
+                if rsa_key_bytes:
+                    s_argv.extend(["-o", f'uat:rsa_keys:"{Path(key_dir) / "server.key"}","{rsa_password}"'])
+                s_argv.extend(["-T", "fields", "-e", "tcp.stream", "-Y", "tls.record.content_type == 23 || http || http2"])
+                st_rc, st_out, _ = safe_run(s_argv, timeout=60)
+                stream_ids: list[str] = []
+                if st_rc == 0:
+                    seen: set[str] = set()
+                    for tok in st_out.decode("utf-8", errors="replace").split():
+                        if tok.isdigit() and tok not in seen:
+                            seen.add(tok)
+                            stream_ids.append(tok)
+                            if len(stream_ids) >= 20:
+                                break
+                for sid in stream_ids:
+                    f_argv = ["tshark", "-r", str(path), "-q"]
+                    if validated_lines:
+                        f_argv.extend(["-o", f"tls.keylog_file:{Path(key_dir) / 'keys.log'}"])
+                    if rsa_key_bytes:
+                        f_argv.extend(["-o", f'uat:rsa_keys:"{Path(key_dir) / "server.key"}","{rsa_password}"'])
+                    f_argv.extend(["-z", f"follow,tls,ascii,{sid}"])
+                    frc, fout, _ = safe_run(f_argv, timeout=30)
+                    if frc != 0:
+                        continue
+                    text = fout.decode("utf-8", errors="replace")
+                    marker = "==================================================================="
+                    body = text.split(marker, 1)[-1].rsplit(marker, 1)[0].strip() if marker in text else ""
+                    if body and len(body) > 0:
+                        # Exclude headers-only empty stream summaries (tshark prints Node 0 / Node 1 lines).
+                        lines_body = [ln for ln in body.splitlines() if ln.strip() and not ln.startswith(("Filter:", "Node 0:", "Node 1:"))]
+                        if lines_body:
+                            decrypted_streams.append({
+                                "tcp_stream": int(sid),
+                                "preview": "\n".join(lines_body)[:8192],
+                                "byte_estimate": len("\n".join(lines_body).encode("utf-8", errors="ignore")),
+                            })
+
+        tls_frames = 0
+        decrypted_count = 0
+        cleartext_count = 0
+        payload_items: list[dict] = []
+        artifacts: list[ArtifactRecord] = []
+
+        for line in out.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            cols = line.split("\t")
+            while len(cols) < len(fields):
+                cols.append("")
+            row = dict(zip(fields, cols))
+            frame_num = row["frame.number"]
+            dt, orig_ts, norm_ts = normalize_utc(row["frame.time_epoch"], "unix")
+            src = row["ip.src"] or row["ipv6.src"]
+            dst = row["ip.dst"] or row["ipv6.dst"]
+            sport = row["tcp.srcport"] or row["udp.srcport"]
+            dport = row["tcp.dstport"] or row["udp.dstport"]
+            proto = row["_ws.col.Protocol"] or "UNKNOWN"
+            info = row["_ws.col.Info"] or ""
+
+            has_tls_layer = bool(row["tls.record.content_type"] or row["tls.app_data_proto"] or proto.startswith(("TLS", "SSL")))
+            if has_tls_layer:
+                tls_frames += 1
+
+            http_method = row["http.request.method"] or row["http2.headers.method"]
+            http_uri = row["http.request.uri"] or row["http2.headers.path"]
+            http_status = row["http.response.code"] or row["http2.headers.status"]
+            http_body_hex = row["http.file_data"] or row["http2.data.data"]
+            http_body_preview, body_is_text = self._decode_hex_preview(http_body_hex)
+
+            # Determine whether this frame contains genuinely decrypted TLS application data.
+            # NOTE: Wireshark sets `tls.app_data_proto` heuristically on port 443 even without a valid key,
+            # so we require real decoded HTTP/HTTP2 headers or body bytes (or non-empty follow,tls stream).
+            is_decrypted_tls = bool(
+                key_mode != "none"
+                and (http_method or http_status or http_body_preview)
+                and (has_tls_layer or proto.startswith(("TLS", "SSL")) or bool(row["tls.record.content_type"]))
+            )
+
+            # Extract cleartext payloads (never labeled as decrypted TLS).
+            cleartext_preview = ""
+            cleartext_is_text = False
+            if not has_tls_layer and not is_decrypted_tls:
+                if http_body_preview:
+                    cleartext_preview, cleartext_is_text = http_body_preview, body_is_text
+                elif row["data.data"]:
+                    cleartext_preview, cleartext_is_text = self._decode_hex_preview(row["data.data"])
+                elif row["tcp.payload"] and proto in {"HTTP", "FTP", "SMTP", "TELNET", "TCP", "DATA", "JSON", "DNS"}:
+                    cleartext_preview, cleartext_is_text = self._decode_hex_preview(row["tcp.payload"])
+
+            if is_decrypted_tls and len(payload_items) < max_payloads:
+                decrypted_count += 1
+                summary_line = " ".join(p for p in (http_method, row["http.host"], http_uri, f"HTTP {http_status}" if http_status else "") if p).strip() or info
+                preview = http_body_preview or summary_line
+                entry = {
+                    "frame": frame_num,
+                    "timestamp": norm_ts,
+                    "src": f"{src}:{sport}" if sport else src,
+                    "dst": f"{dst}:{dport}" if dport else dst,
+                    "protocol": proto,
+                    "app_proto": row["tls.app_data_proto"] or proto,
+                    "content_type": row["http.content_type"] or None,
+                    "decrypted_with_key": True,
+                    "is_text": body_is_text or bool(summary_line),
+                    "summary": summary_line[:240],
+                    "payload_preview": preview[:4096],
+                }
+                payload_items.append(entry)
+                artifacts.append(ArtifactRecord(
+                    artifact_type="decrypted_payload",
+                    source_type="network",
+                    timestamp=dt,
+                    original_timestamp=orig_ts,
+                    normalized_utc_timestamp=norm_ts,
+                    ip_address=dst or src or None,
+                    extraction_tool="tshark",
+                    extraction_method=f"authorized_{key_mode}",
+                    source_reference=f"{evidence_id}:frame={frame_num}:decrypted",
+                    case_id=case_id,
+                    evidence_id=evidence_id,
+                    raw_metadata={**entry, "key_fingerprints": key_fingerprints},
+                ))
+            elif (cleartext_preview or (not has_tls_layer and (http_method or http_status))) and len(payload_items) < max_payloads:
+                if not (cleartext_is_text or http_method or http_status):
+                    continue
+                cleartext_count += 1
+                summary_line = " ".join(p for p in (http_method, row["http.host"], http_uri, f"HTTP {http_status}" if http_status else "") if p).strip() or info
+                entry = {
+                    "frame": frame_num,
+                    "timestamp": norm_ts,
+                    "src": f"{src}:{sport}" if sport else src,
+                    "dst": f"{dst}:{dport}" if dport else dst,
+                    "protocol": proto,
+                    "app_proto": proto,
+                    "content_type": row["http.content_type"] or None,
+                    "decrypted_with_key": False,
+                    "is_text": cleartext_is_text or bool(summary_line),
+                    "summary": summary_line[:240],
+                    "payload_preview": (cleartext_preview or summary_line)[:4096],
+                }
+                payload_items.append(entry)
+                artifacts.append(ArtifactRecord(
+                    artifact_type="cleartext_payload",
+                    source_type="network",
+                    timestamp=dt,
+                    original_timestamp=orig_ts,
+                    normalized_utc_timestamp=norm_ts,
+                    ip_address=dst or src or None,
+                    extraction_tool="tshark",
+                    extraction_method="cleartext_inspection",
+                    source_reference=f"{evidence_id}:frame={frame_num}:cleartext",
+                    case_id=case_id,
+                    evidence_id=evidence_id,
+                    raw_metadata=entry,
+                ))
+
+        # Add reassembled decrypted stream artifacts when present.
+        for stream in decrypted_streams:
+            artifacts.append(ArtifactRecord(
+                artifact_type="decrypted_payload",
+                source_type="network",
+                extraction_tool="tshark",
+                extraction_method=f"follow_tls_stream_{key_mode}",
+                source_reference=f"{evidence_id}:tls_stream={stream['tcp_stream']}",
+                case_id=case_id,
+                evidence_id=evidence_id,
+                raw_metadata={
+                    "tcp_stream": stream["tcp_stream"],
+                    "decrypted_with_key": True,
+                    "byte_estimate": stream["byte_estimate"],
+                    "payload_preview": stream["preview"][:4096],
+                    "key_fingerprints": key_fingerprints,
+                },
+            ))
+
+        decrypted_any = decrypted_count > 0 or len(decrypted_streams) > 0
+        if key_mode != "none":
+            if decrypted_any:
+                status = "decrypted"
+            else:
+                status = "key_no_match"
+                warnings.append(
+                    "Authorized key material was validated and passed to tshark, but no TLS frames matched it. "
+                    "Verify the key log or RSA private key came from the same session as this capture."
+                )
+        elif tls_frames > 0 and cleartext_count == 0:
+            status = "encrypted_no_key"
+            warnings.append("Encrypted TLS traffic detected, and no authorized key was supplied. Payloads remain encrypted.")
+        else:
+            status = "cleartext_only"
+            if tls_frames > 0:
+                warnings.append("Cleartext payloads were extracted; encrypted TLS frames require an authorized SSLKEYLOGFILE or RSA private key.")
+
+        return {
+            "decryption_status": status,
+            "encrypted_payload_decrypted": decrypted_any,
+            "key_mode": key_mode,
+            "key_fingerprints": key_fingerprints,
+            "tls_frames_seen": tls_frames,
+            "decrypted_frame_count": decrypted_count,
+            "decrypted_streams_count": len(decrypted_streams),
+            "cleartext_payload_count": cleartext_count,
+            "payloads": payload_items,
+            "decrypted_streams": decrypted_streams,
+            "warnings": warnings,
+            "artifacts": artifacts,
+        }

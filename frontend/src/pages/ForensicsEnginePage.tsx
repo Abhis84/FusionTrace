@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Download, FileCode2, Play, Search, ShieldAlert, Wrench } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Download, FileCode2, KeyRound, LockOpen, Play, Search, ShieldAlert, Wrench } from 'lucide-react'
 import { request } from '../api'
+import { useToast } from '../components/feedback'
 import { Badge, Button, Card, ErrorState, LoadingState, PageHeading } from '../components/ui'
 import { formatDateTime } from '../components/utils'
 
@@ -41,6 +42,17 @@ type RecoveryResult = {
   files: { name: string; offset_sector: number; size_bytes: number; sha256: string; signature: string }[];
   warnings: string[];
 }
+type DecryptPayloadItem = {
+  frame: string; timestamp: string | null; src: string; dst: string; protocol: string; app_proto: string;
+  content_type: string | null; decrypted_with_key: boolean; is_text: boolean; summary: string; payload_preview: string
+}
+type DecryptResult = {
+  job_id: string; evidence_id: string; decryption_status: string; encrypted_payload_decrypted: boolean;
+  key_mode: string; key_fingerprints: Record<string, string>; tls_frames_seen: number;
+  decrypted_frame_count: number; decrypted_streams_count: number; cleartext_payload_count: number;
+  payloads: DecryptPayloadItem[]; decrypted_streams: { tcp_stream: number; preview: string; byte_estimate: number }[];
+  warnings: string[]; artifacts_created: number
+}
 
 const EYEBROWS: Record<EngineName, string> = {
   disk: 'DISK FORENSICS ENGINE',
@@ -52,6 +64,7 @@ const EYEBROWS: Record<EngineName, string> = {
 
 export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
   const client = useQueryClient()
+  const toast = useToast()
   const [evidenceId, setEvidenceId] = useState('')
   const [selectedJobId, setSelectedJobId] = useState('')
   const [search, setSearch] = useState('')
@@ -59,6 +72,14 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [launchError, setLaunchError] = useState('')
   const [recovery, setRecovery] = useState<RecoveryResult | null>(null)
+  const [decryptOpen, setDecryptOpen] = useState(false)
+  const [keylogText, setKeylogText] = useState('')
+  const [keylogFile, setKeylogFile] = useState<File | null>(null)
+  const [rsaKeyFile, setRsaKeyFile] = useState<File | null>(null)
+  const [rsaPassword, setRsaPassword] = useState('')
+  const [decryptResult, setDecryptResult] = useState<DecryptResult | null>(null)
+  const keylogInputRef = useRef<HTMLInputElement>(null)
+  const rsaInputRef = useRef<HTMLInputElement>(null)
 
   const engines = useQuery({ queryKey: ['forensics-engines'], queryFn: () => request<EngineStatus[]>('/forensics/engines'), staleTime: 60_000 })
   const info = engines.data?.find((item) => item.engine === engine)
@@ -80,6 +101,12 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
     setLaunchError('')
     setExpandedId(null)
     setRecovery(null)
+    setDecryptOpen(false)
+    setDecryptResult(null)
+    setKeylogText('')
+    setKeylogFile(null)
+    setRsaKeyFile(null)
+    setRsaPassword('')
   }, [engine])
 
   useEffect(() => {
@@ -121,6 +148,43 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
     onError: (err: Error) => setLaunchError(err.message),
   })
 
+  const decryptPayloads = useMutation({
+    mutationFn: async () => {
+      const form = new FormData()
+      if (keylogFile) form.append('keylog_file', keylogFile)
+      if (keylogText.trim()) form.append('keylog_text', keylogText.trim())
+      if (rsaKeyFile) form.append('rsa_key_file', rsaKeyFile)
+      if (rsaPassword) form.append('rsa_password', rsaPassword)
+      return request<DecryptResult>(`/forensics/network/${evidenceId}/decrypt`, { method: 'POST', body: form })
+    },
+    onSuccess: (res) => {
+      setLaunchError('')
+      setDecryptResult(res)
+      // Immediately clear sensitive key inputs from browser memory after submission.
+      setKeylogText('')
+      setKeylogFile(null)
+      setRsaKeyFile(null)
+      setRsaPassword('')
+      if (keylogInputRef.current) keylogInputRef.current.value = ''
+      if (rsaInputRef.current) rsaInputRef.current.value = ''
+      setSelectedJobId(res.job_id)
+      void client.invalidateQueries({ queryKey: ['forensics-jobs', 'network'] })
+      void client.invalidateQueries({ queryKey: ['forensics-artifacts'] })
+      void client.invalidateQueries({ queryKey: ['dashboard'] })
+      if (res.encrypted_payload_decrypted) {
+        toast.success(`Decrypted ${res.decrypted_frame_count} frame(s) and ${res.decrypted_streams_count} TLS stream(s) using authorized key.`)
+      } else if (res.decryption_status === 'key_no_match') {
+        toast.warning('Key validated, but no TLS frames in this capture matched it.')
+      } else {
+        toast.info(`Extracted ${res.cleartext_payload_count} cleartext payload(s).`)
+      }
+    },
+    onError: (err: Error) => {
+      setLaunchError(err.message)
+      toast.error(err.message)
+    },
+  })
+
   async function downloadFile(url: string, fallbackName: string) {
     try {
       const response = await fetch(url, { headers: { Authorization: `Bearer ${localStorage.getItem('fusiontrace_token')}` } })
@@ -133,7 +197,7 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
       anchor.click()
       URL.revokeObjectURL(objUrl)
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : 'Download failed')
+      toast.error(err instanceof Error ? err.message : 'Download failed')
     }
   }
 
@@ -182,18 +246,124 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
               <Download size={14} />{recoverDeleted.isPending ? 'Recovering…' : 'Recover Deleted Files'}
             </Button>
           )}
+          {engine === 'network' && (
+            <Button variant="secondary" disabled={!evidenceId || !info.available} onClick={() => setDecryptOpen((v) => !v)}>
+              <KeyRound size={14} /> Decrypt / Inspect Payloads
+            </Button>
+          )}
           <Button disabled={!evidenceId || !info.available || runAnalysis.isPending} onClick={() => runAnalysis.mutate()}>
             <Play size={14} />{runAnalysis.isPending ? 'Starting…' : `Run ${info.display_name}`}
           </Button>
         </div>
       </div>
       {launchError && <div className="inline-error mt-3" role="alert">{launchError}</div>}
+      {engine === 'network' && decryptOpen && (
+        <div className="mt-4 rounded-lg border border-slate-700/80 bg-slate-900/50 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="section-kicker flex items-center gap-1.5"><LockOpen size={13} /> AUTHORIZED PAYLOAD DECRYPTION (TSHARK)</div>
+              <p className="subtle-text m-0 mt-1">
+                Provide an authorized <strong>SSLKEYLOGFILE</strong> (TLS 1.2 / 1.3) or PEM <strong>RSA private key</strong> (non-PFS TLS), or leave blank to inspect cleartext HTTP/TCP payloads only. Keys are used in memory, wiped immediately, and never stored.
+              </p>
+            </div>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <label className="evidence-case-select">
+              Upload SSLKEYLOGFILE (.log / .txt)
+              <input ref={keylogInputRef} type="file" accept=".log,.txt,.keys" onChange={(e) => setKeylogFile(e.target.files?.[0] ?? null)} />
+            </label>
+            <label className="evidence-case-select">
+              Or upload authorized RSA private key (.pem / .key)
+              <input ref={rsaInputRef} type="file" accept=".pem,.key" onChange={(e) => setRsaKeyFile(e.target.files?.[0] ?? null)} />
+            </label>
+          </div>
+          {rsaKeyFile && (
+            <label className="evidence-case-select max-w-sm">
+              RSA key password (if encrypted)
+              <input type="password" value={rsaPassword} onChange={(e) => setRsaPassword(e.target.value)} autoComplete="off" placeholder="Optional passphrase" />
+            </label>
+          )}
+          <label className="evidence-case-select">
+            Or paste NSS SSLKEYLOGFILE lines directly (optional)
+            <textarea
+              rows={3}
+              value={keylogText}
+              onChange={(e) => setKeylogText(e.target.value)}
+              placeholder="CLIENT_RANDOM <hex> <hex>&#10;CLIENT_TRAFFIC_SECRET_0 <hex> <hex>"
+              className="rounded-md border border-slate-700/80 bg-slate-950/60 p-2 font-mono text-xs"
+            />
+          </label>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" onClick={() => setDecryptOpen(false)}>Close</Button>
+            <Button disabled={!evidenceId || decryptPayloads.isPending} onClick={() => decryptPayloads.mutate()}>
+              <LockOpen size={14} />{decryptPayloads.isPending ? 'Decrypting…' : keylogFile || keylogText.trim() || rsaKeyFile ? 'Decrypt with Authorized Key' : 'Inspect Cleartext Payloads'}
+            </Button>
+          </div>
+        </div>
+      )}
       {info.missing_optional.length > 0 && (
         <div className="mt-3 text-xs text-slate-400">
           Optional tools not detected: {info.missing_optional.join(', ')}. {info.install_hint}
         </div>
       )}
     </Card>
+
+    {decryptResult && (
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="section-kicker">PAYLOAD DECRYPTION & INSPECTION RESULT</div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-sm">
+              <Badge tone={decryptResult.encrypted_payload_decrypted ? 'green' : decryptResult.decryption_status === 'key_no_match' ? 'amber' : 'default'}>
+                {decryptResult.decryption_status.replaceAll('_', ' ').toUpperCase()}
+              </Badge>
+              <span>
+                TLS frames: <strong>{decryptResult.tls_frames_seen}</strong> · Decrypted frames: <strong>{decryptResult.decrypted_frame_count}</strong> · Reassembled streams: <strong>{decryptResult.decrypted_streams_count}</strong> · Cleartext: <strong>{decryptResult.cleartext_payload_count}</strong>
+              </span>
+            </div>
+          </div>
+          {decryptResult.key_fingerprints.keylog_sha256 && (
+            <span className="mono-label">Key SHA-256: {decryptResult.key_fingerprints.keylog_sha256}… (not stored)</span>
+          )}
+        </div>
+        {decryptResult.warnings.length > 0 && (
+          <div className="space-y-1 text-xs text-amber-300">
+            {decryptResult.warnings.map((w, i) => <div key={i}>• {w}</div>)}
+          </div>
+        )}
+        {decryptResult.decrypted_streams.length > 0 && (
+          <div className="space-y-2">
+            <div className="section-kicker">REASSEMBLED DECRYPTED TLS STREAMS</div>
+            {decryptResult.decrypted_streams.map((st) => (
+              <details key={st.tcp_stream} open className="rounded border border-slate-700/80 bg-slate-950/60 p-3">
+                <summary className="cursor-pointer text-xs font-semibold text-cyan-300">TCP Stream #{st.tcp_stream} ({st.byte_estimate} bytes)</summary>
+                <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">{st.preview}</pre>
+              </details>
+            ))}
+          </div>
+        )}
+        {decryptResult.payloads.length > 0 ? (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead><tr><th>FRAME</th><th>FLOW</th><th>PROTO</th><th>SOURCE</th><th>PAYLOAD PREVIEW</th></tr></thead>
+              <tbody>
+                {decryptResult.payloads.map((p, idx) => (
+                  <tr key={`${p.frame}-${idx}`}>
+                    <td className="mono-label">#{p.frame}</td>
+                    <td className="mono-label">{p.src} → {p.dst}</td>
+                    <td>{p.app_proto}</td>
+                    <td><Badge tone={p.decrypted_with_key ? 'green' : 'default'}>{p.decrypted_with_key ? 'DECRYPTED TLS' : 'CLEARTEXT'}</Badge></td>
+                    <td><pre className="m-0 max-h-24 max-w-md overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">{p.payload_preview}</pre></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="subtle-text">No readable cleartext or decrypted TLS payloads were extracted from this capture.</div>
+        )}
+      </Card>
+    )}
 
     {recovery && (
       <Card className="p-4 space-y-3">

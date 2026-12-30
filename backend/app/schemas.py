@@ -13,6 +13,15 @@ class LoginInput(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class ProfileUpdateInput(BaseModel):
+    full_name: str = Field(min_length=1, max_length=160)
+
+
+class PasswordChangeInput(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
+
+
 class UserOutput(BaseModel):
     id: str
     email: str

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRightLeft, Check, ClipboardCheck, Download, FileArchive, FileClock, FilePlus2, Fingerprint, Folder, FolderOpen, HardDrive, RefreshCw, Search, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { ApiError, request, type CaseListItem } from '../api'
+import { HelpTooltip, TableSkeleton, useConfirm, useToast } from '../components/feedback'
 import { Button, Card, ErrorState, LoadingState, PageHeading } from '../components/ui'
 import { formatDateTime } from '../components/utils'
 
@@ -59,8 +60,9 @@ function uploadFiles(caseId: string, files: File[], relativePaths: string[], sou
 function formatBytes(value: number) { if (value < 1024) return `${value} B`; const units = ['KB', 'MB', 'GB', 'TB']; let size = value / 1024; let i = 0; while (size >= 1024 && i < units.length - 1) { size /= 1024; i++ } return `${size.toFixed(1)} ${units[i]}` }
 
 export function EvidenceVaultPage() {
+  const [searchParams] = useSearchParams()
   const [search, setSearch] = useState('')
-  const [caseId, setCaseId] = useState('')
+  const [caseId, setCaseId] = useState(() => searchParams.get('case_id') ?? '')
   const [evidenceType, setEvidenceType] = useState('')
   const [sourceInfo, setSourceInfo] = useState('')
   const [acquiredAt, setAcquiredAt] = useState('')
@@ -102,13 +104,14 @@ export function EvidenceVaultPage() {
     {progress !== null && <Card className="upload-progress"><div><strong>{progress < 100 ? 'Transferring evidence' : 'Hashing and validating on server'}</strong><span>{progress < 100 ? `${progress}% uploaded` : 'Upload complete · integrity hashes are being finalized'}</span></div><div className="progress-track"><i style={{ width: `${Math.max(progress, progress === 100 ? 100 : 2)}%` }} /></div></Card>}
     {message && <div className="evidence-message" role="status">{message}</div>}
     <Card className="evidence-inventory"><div className="evidence-list-tools"><label className="search-field"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search evidence filenames" aria-label="Search evidence" /></label><select value={evidenceType} onChange={(event) => setEvidenceType(event.target.value)} aria-label="Filter by evidence type"><option value="">All evidence types</option>{EVIDENCE_TYPES.map((type) => <option key={type.value} value={type.value}>{type.label}</option>)}</select>{(caseId || evidenceType) && <button className="text-control" onClick={() => { setCaseId(''); setEvidenceType('') }}>Clear filters</button>}</div>
-      {inventory.isLoading ? <LoadingState label="Loading evidence inventory" /> : inventory.error ? <ErrorState message={inventory.error.message} retry={() => void inventory.refetch()} /> : inventory.data?.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>EVIDENCE</th><th>TYPE</th><th>SIZE</th><th>INTEGRITY</th><th>IMPORTED</th><th /></tr></thead><tbody>{inventory.data.map((item) => <tr key={item.id}><td><Link className="table-case-link" to={`/evidence/${item.id}`}><span className="mono-label">{item.id.slice(0, 8).toUpperCase()}</span><strong>{item.filename}</strong><small>{item.case_id}</small></Link></td><td>{item.evidence_type.replaceAll('_', ' ')}</td><td>{formatBytes(item.size_bytes)}</td><td><span className={`integrity-pill ${item.verification_status === 'Verified' ? 'integrity-good' : 'integrity-alert'}`}>{item.verification_status === 'Verified' ? <Check size={12} /> : <ShieldAlert size={12} />}{item.verification_status}</span></td><td>{formatDateTime(item.imported_at)}</td><td><Link className="row-open" aria-label={`Open ${item.filename}`} to={`/evidence/${item.id}`}><ClipboardCheck size={15} /></Link></td></tr>)}</tbody></table></div> : <div className="empty-panel"><div className="empty-icon"><FileArchive size={20} /></div><strong>{search || evidenceType ? 'No matching evidence' : 'Evidence vault is empty'}</strong><span>{search || evidenceType ? 'Try another filename search or evidence type filter.' : 'Choose an investigation and import an evidence file or folder.'}</span></div>}</Card>
+      {inventory.isLoading ? <TableSkeleton rows={5} /> : inventory.error ? <ErrorState message={inventory.error.message} retry={() => void inventory.refetch()} /> : inventory.data?.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>EVIDENCE</th><th>TYPE</th><th>SIZE</th><th>INTEGRITY</th><th>IMPORTED</th><th /></tr></thead><tbody>{inventory.data.map((item) => <tr key={item.id}><td><Link className="table-case-link" to={`/evidence/${item.id}`}><span className="mono-label">{item.id.slice(0, 8).toUpperCase()}</span><strong>{item.filename}</strong><small>{item.case_id}</small></Link></td><td>{item.evidence_type.replaceAll('_', ' ')}</td><td>{formatBytes(item.size_bytes)}</td><td><span className={`integrity-pill ${item.verification_status === 'Verified' ? 'integrity-good' : 'integrity-alert'}`}>{item.verification_status === 'Verified' ? <Check size={12} /> : <ShieldAlert size={12} />}{item.verification_status}</span></td><td>{formatDateTime(item.imported_at)}</td><td><Link className="row-open" aria-label={`Open ${item.filename}`} to={`/evidence/${item.id}`}><ClipboardCheck size={15} /></Link></td></tr>)}</tbody></table></div> : <div className="empty-panel"><div className="empty-icon"><FileArchive size={20} /></div><strong>{search || evidenceType ? 'No matching evidence' : 'Evidence vault is empty'}</strong><span>{search || evidenceType ? 'Try another filename search or evidence type filter.' : 'Choose an investigation and import an evidence file or folder.'}</span></div>}</Card>
   </div>
 }
 
 export function EvidenceDetailPage() {
   const { evidenceId = '' } = useParams()
   const client = useQueryClient()
+  const toast = useToast()
   const [activeJob, setActiveJob] = useState<HashJob | null>(null)
   const [jobError, setJobError] = useState('')
   const [recipient, setRecipient] = useState('')
@@ -146,8 +149,8 @@ export function EvidenceDetailPage() {
   })
   const anchor = useMutation({
     mutationFn: () => request<{ chain_digest_sha256: string; witness_type: string }>(`/evidence/${evidenceId}/custody/anchor`, { method: 'POST' }),
-    onSuccess: (res) => window.alert(`Custody chain anchored (${res.witness_type}). SHA-256: ${res.chain_digest_sha256}`),
-    onError: (err: Error) => window.alert(err.message),
+    onSuccess: (res) => toast.success(`Custody chain anchored (${res.witness_type}). SHA-256: ${res.chain_digest_sha256.slice(0, 20)}…`),
+    onError: (err: Error) => toast.error(err.message),
   })
   function submitTransfer(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (recipient.trim()) transfer.mutate() }
 
@@ -168,7 +171,7 @@ export function EvidenceDetailPage() {
       anchorEl.download = item.filename
       anchorEl.click()
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : 'Download failed')
+      toast.error(error instanceof Error ? error.message : 'Download failed')
     }
   }
 
@@ -182,8 +185,9 @@ export function EvidenceDetailPage() {
       anchorEl.download = `custody-proof-${item.id.slice(0, 8)}.json`
       anchorEl.click()
       URL.revokeObjectURL(url)
+      toast.success('Custody proof JSON exported.')
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : 'Proof export failed')
+      toast.error(error instanceof Error ? error.message : 'Proof export failed')
     }
   }
 
@@ -205,6 +209,8 @@ type BrowseEntry = { name: string; rel_path: string; full_path: string; is_dir: 
 
 function ExternalDrivesPanel({ caseId, onRegistered }: { caseId: string; onRegistered: () => void }) {
   const client = useQueryClient()
+  const confirm = useConfirm()
+  const toast = useToast()
   const [customPath, setCustomPath] = useState('')
   const [activeRoot, setActiveRoot] = useState('')
   const [subpath, setSubpath] = useState('')
@@ -295,9 +301,34 @@ function ExternalDrivesPanel({ caseId, onRegistered }: { caseId: string; onRegis
     onError: (err: Error) => setDriveErr(err.message),
   })
 
-  function requestAccess(path: string, label: string) {
-    if (window.confirm(`Allow FusionTrace read-only, in-place access to "${path}"?\n\nNo files will be uploaded or modified.`)) {
-      grant.mutate({ path, label })
+  async function requestAccess(path: string, label: string) {
+    const ok = await confirm({
+      title: 'Allow read-only access?',
+      message: `Allow FusionTrace read-only, in-place access to "${path}"?\n\nNo files will be uploaded or modified.`,
+      confirmLabel: 'Allow read-only access',
+    })
+    if (ok) grant.mutate({ path, label })
+  }
+
+  async function requestMount(devicePath: string) {
+    const ok = await confirm({
+      title: 'Mount drive read-only?',
+      message: `Mount ${devicePath} in read-only mode and grant FusionTrace in-place access?\n\nNo data will be modified or uploaded.`,
+      confirmLabel: 'Mount read-only',
+    })
+    if (ok) mountDrive.mutate(devicePath)
+  }
+
+  async function requestRevoke(rootPath: string) {
+    const ok = await confirm({
+      title: 'Revoke drive access?',
+      message: `Revoke read-only access to "${rootPath}"? Active references to this drive will be blocked until you re-grant access.`,
+      confirmLabel: 'Revoke access',
+      tone: 'danger',
+    })
+    if (ok) {
+      revoke.mutate(rootPath)
+      toast.info(`Access revoked for ${rootPath}.`)
     }
   }
 
@@ -306,7 +337,7 @@ function ExternalDrivesPanel({ caseId, onRegistered }: { caseId: string; onRegis
       <div className="flex items-center gap-2">
         <HardDrive size={18} className="text-cyan-400" />
         <div>
-          <strong className="text-xs font-semibold text-slate-100">External Hard Drives (Direct Read-Only — No Upload)</strong>
+          <strong className="text-xs font-semibold text-slate-100 inline-flex items-center gap-1.5">External Hard Drives (Direct Read-Only — No Upload) <HelpTooltip text="Read-only mode lets you browse, hash, and scan files straight from a USB/external hard drive without modifying it or copying data into the vault." /></strong>
           <p className="text-[11px] text-slate-400">Dynamically detects attached USB/external drives. Access files in place to browse, hash, and register zero-copy references into a case without uploading data.</p>
         </div>
       </div>
@@ -336,7 +367,7 @@ function ExternalDrivesPanel({ caseId, onRegistered }: { caseId: string; onRegis
                     <Button variant="secondary" disabled={unmountDrive.isPending} onClick={() => unmountDrive.mutate(p.path)}>Unmount</Button>
                   </div>
                 ) : (
-                  <Button variant="secondary" disabled={mountDrive.isPending} onClick={() => { if (window.confirm(`Mount ${p.path} read-only and grant FusionTrace in-place access?\n\nNo data will be modified or uploaded.`)) mountDrive.mutate(p.path) }}>
+                  <Button variant="secondary" disabled={mountDrive.isPending} onClick={() => void requestMount(p.path)}>
                     {mountDrive.isPending ? 'Mounting…' : 'Mount Read-Only'}
                   </Button>
                 )}
@@ -364,7 +395,7 @@ function ExternalDrivesPanel({ caseId, onRegistered }: { caseId: string; onRegis
         {drives.data.grants.map((g) => (
           <div key={g.root_path} className="flex items-center gap-2 rounded border border-cyan-700/50 bg-slate-900 px-2.5 py-1 text-xs">
             <button type="button" className="text-cyan-300 underline" onClick={() => { setActiveRoot(g.root_path); setSubpath('') }}>{g.root_path}</button>
-            <button type="button" className="text-slate-400 hover:text-rose-300" onClick={() => revoke.mutate(g.root_path)}>Revoke</button>
+            <button type="button" className="text-slate-400 hover:text-rose-300" onClick={() => void requestRevoke(g.root_path)}>Revoke</button>
           </div>
         ))}
       </div>

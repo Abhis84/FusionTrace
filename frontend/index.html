@@ -1,10 +1,28 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101316" />
+    <meta name="description" content="FusionTrace — local-first digital forensics and incident investigation workspace." />
+    <meta name="theme-color" content="#0b1118" />
     <title>FusionTrace | Investigation Workspace</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('fusiontrace_theme') || 'system';
+          var resolved = saved === 'light' || saved === 'dark'
+            ? saved
+            : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+          document.documentElement.setAttribute('data-theme', resolved);
+          document.documentElement.style.colorScheme = resolved;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', resolved === 'light' ? '#f6f8fb' : '#0b1118');
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>
