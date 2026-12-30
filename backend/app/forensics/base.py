@@ -103,6 +103,10 @@ def _local_binary(name: str) -> str | None:
         candidate = _local_ewf_root() / "usr" / "bin" / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
+    if name in {"aleapp", "ileapp"}:
+        candidate = Path(__file__).resolve().parents[2] / ".tools" / "bin" / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     if name in {"vol", "vol3", "volatility3"}:
         candidate = _local_venv_bin() / name
         if candidate.is_file() and os.access(candidate, os.X_OK):

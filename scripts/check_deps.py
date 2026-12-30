@@ -11,6 +11,7 @@ print("=== FusionTrace Host Dependency Check ===")
 print("\nBinaries:")
 LOCAL_ZEEK = __import__("pathlib").Path(__file__).resolve().parents[1] / "backend" / ".tools" / "zeek" / "usr" / "bin" / "zeek"
 LOCAL_EWF = __import__("pathlib").Path(__file__).resolve().parents[1] / "backend" / ".tools" / "ewf" / "usr" / "bin"
+LOCAL_TOOLS_BIN = __import__("pathlib").Path(__file__).resolve().parents[1] / "backend" / ".tools" / "bin"
 LOCAL_VENV = __import__("pathlib").Path(__file__).resolve().parents[1] / "backend" / ".venv" / "bin"
 for b in BINARIES:
     found = shutil.which(b)
@@ -18,6 +19,8 @@ for b in BINARIES:
         found = str(LOCAL_ZEEK)
     if not found and b in {"ewfinfo", "ewfverify", "ewfexport"} and (LOCAL_EWF / b).is_file():
         found = str(LOCAL_EWF / b)
+    if not found and b in {"aleapp", "ileapp"} and (LOCAL_TOOLS_BIN / b).is_file():
+        found = str(LOCAL_TOOLS_BIN / b)
     if not found and b in {"vol", "vol3"} and (LOCAL_VENV / b).is_file():
         found = str(LOCAL_VENV / b)
     print(f"  {b:14s} {'OK -> ' + found if found else 'MISSING'}")
