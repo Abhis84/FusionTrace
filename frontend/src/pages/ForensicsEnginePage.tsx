@@ -35,6 +35,12 @@ type Artifact = {
   extraction_tool: string; extraction_method: string; source_reference: string; raw_metadata: Record<string, unknown>
 }
 type ArtifactPage = { total: number; limit: number; offset: number; items: Artifact[] }
+type RecoveryResult = {
+  recovery_id: string; evidence_id: string; download_url: string;
+  recovered_count: number; total_bytes: number; zip_size_bytes: number; zip_sha256: string;
+  files: { name: string; offset_sector: number; size_bytes: number; sha256: string; signature: string }[];
+  warnings: string[];
+}
 
 const EYEBROWS: Record<EngineName, string> = {
   disk: 'DISK FORENSICS ENGINE',
@@ -52,6 +58,7 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
   const [artifactType, setArtifactType] = useState('')
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [launchError, setLaunchError] = useState('')
+  const [recovery, setRecovery] = useState<RecoveryResult | null>(null)
 
   const engines = useQuery({ queryKey: ['forensics-engines'], queryFn: () => request<EngineStatus[]>('/forensics/engines'), staleTime: 60_000 })
   const info = engines.data?.find((item) => item.engine === engine)
@@ -72,6 +79,7 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
     setArtifactType('')
     setLaunchError('')
     setExpandedId(null)
+    setRecovery(null)
   }, [engine])
 
   useEffect(() => {
@@ -100,6 +108,15 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
       setSelectedJobId(job.id)
       void client.invalidateQueries({ queryKey: ['forensics-jobs', engine] })
       void client.invalidateQueries({ queryKey: ['evidence'] })
+    },
+    onError: (err: Error) => setLaunchError(err.message),
+  })
+
+  const recoverDeleted = useMutation({
+    mutationFn: () => request<RecoveryResult>(`/forensics/disk/${evidenceId}/recover`, { method: 'POST' }),
+    onSuccess: (res) => {
+      setLaunchError('')
+      setRecovery(res)
     },
     onError: (err: Error) => setLaunchError(err.message),
   })
@@ -159,9 +176,16 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
           </div>
           {compatible.length === 0 && <span className="subtle-text">No compatible evidence uploaded yet. <Link to="/evidence" className="underline">Import evidence in the Evidence Vault</Link>.</span>}
         </div>
-        <Button disabled={!evidenceId || !info.available || runAnalysis.isPending} onClick={() => runAnalysis.mutate()}>
-          <Play size={14} />{runAnalysis.isPending ? 'Starting…' : `Run ${info.display_name}`}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {engine === 'disk' && (
+            <Button variant="secondary" disabled={!evidenceId || !info.available || recoverDeleted.isPending} onClick={() => recoverDeleted.mutate()}>
+              <Download size={14} />{recoverDeleted.isPending ? 'Recovering…' : 'Recover Deleted Files'}
+            </Button>
+          )}
+          <Button disabled={!evidenceId || !info.available || runAnalysis.isPending} onClick={() => runAnalysis.mutate()}>
+            <Play size={14} />{runAnalysis.isPending ? 'Starting…' : `Run ${info.display_name}`}
+          </Button>
+        </div>
       </div>
       {launchError && <div className="inline-error mt-3" role="alert">{launchError}</div>}
       {info.missing_optional.length > 0 && (
@@ -170,6 +194,46 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
         </div>
       )}
     </Card>
+
+    {recovery && (
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="section-kicker">DELETED FILE RECOVERY (TSK_RECOVER)</div>
+            <div className="mt-1 text-sm text-slate-200">
+              Recovered <strong>{recovery.recovered_count}</strong> deleted file(s) ({recovery.total_bytes} bytes) · ZIP SHA-256: <code className="mono-label">{recovery.zip_sha256.slice(0, 16)}…</code>
+            </div>
+          </div>
+          <Button variant="secondary" onClick={() => void downloadFile(`${API.replace(/\/api\/v1\/?$/, '')}${recovery.download_url}`, `recovered-${recovery.recovery_id.slice(0, 8)}.zip`)}>
+            <Download size={14} /> Download Recovered ZIP
+          </Button>
+        </div>
+        {recovery.warnings.length > 0 && (
+          <div className="space-y-1 text-xs text-amber-300">
+            {recovery.warnings.map((w, i) => <div key={i}>• {w}</div>)}
+          </div>
+        )}
+        {recovery.files.length > 0 ? (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead><tr><th>FILE</th><th>SIZE (B)</th><th>SIGNATURE</th><th>SHA-256</th></tr></thead>
+              <tbody>
+                {recovery.files.map((f) => (
+                  <tr key={f.name}>
+                    <td className="mono-label">{f.name}</td>
+                    <td>{f.size_bytes}</td>
+                    <td>{f.signature}</td>
+                    <td className="mono-label">{f.sha256.slice(0, 20)}…</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="subtle-text">No unallocated/deleted file entries were recoverable from this image.</div>
+        )}
+      </Card>
+    )}
 
     {jobs.data && jobs.data.length > 0 && (
       <Card className="p-4">
@@ -218,12 +282,17 @@ export function ForensicsEnginePage({ engine }: { engine: EngineName }) {
             )}
             {summaryEntries.length > 0 && (
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-                {summaryEntries.map(([key, value]) => (
-                  <div key={key} className="rounded-md border border-slate-700/70 bg-slate-900/50 p-2.5">
-                    <div className="text-[11px] uppercase tracking-wide text-slate-400">{key.replaceAll('_', ' ')}</div>
-                    <div className="mt-1 text-sm font-semibold text-slate-100">{String(value)}</div>
-                  </div>
-                ))}
+                {summaryEntries.map(([key, value]) => {
+                  const formatted = value && typeof value === 'object'
+                    ? Object.entries(value as Record<string, unknown>).slice(0, 6).map(([k, v]) => `${k}: ${String(v)}`).join(', ') || '—'
+                    : String(value ?? '—')
+                  return (
+                    <div key={key} className="rounded-md border border-slate-700/70 bg-slate-900/50 p-2.5">
+                      <div className="text-[11px] uppercase tracking-wide text-slate-400">{key.replaceAll('_', ' ')}</div>
+                      <div className="mt-1 break-words text-sm font-semibold text-slate-100">{formatted}</div>
+                    </div>
+                  )
+                })}
               </div>
             )}
           </div>

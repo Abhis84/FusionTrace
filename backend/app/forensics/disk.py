@@ -1,8 +1,13 @@
 """Disk Forensics Engine backed by The Sleuth Kit (plus optional pytsk3 / libewf)."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 from pathlib import Path
 import re
+import tempfile
+import zipfile
 
 from .base import (
     ArtifactRecord,
@@ -350,3 +355,104 @@ class DiskForensicsAdapter(ForensicAdapter):
             warnings=warnings,
             tool_status=deps,
         )
+
+    def recover_deleted_files(
+        self,
+        path: Path,
+        evidence_id: str,
+        out_zip_path: Path,
+        offset: int | None = None,
+        max_files: int = 200,
+        max_bytes_per_file: int = 50 * 1024 * 1024,
+    ) -> dict:
+        """Recover unallocated/deleted files using tsk_recover into a read-only ZIP bundle."""
+        if not has_binary("tsk_recover"):
+            raise RuntimeError("tsk_recover (The Sleuth Kit) is not installed on this host.")
+        if not path.is_file():
+            raise ValueError("Disk image file is missing on disk")
+
+        # Determine partition offsets when not explicitly specified.
+        offsets: list[int]
+        if offset is not None:
+            offsets = [max(0, int(offset))]
+        else:
+            rc, mmls_out, _ = safe_run(["mmls", str(path)], timeout=60)
+            parts = self._parse_mmls(mmls_out.decode("utf-8", errors="replace")) if rc == 0 else []
+            offsets = [p["start_sector"] for p in parts] if parts else [0]
+
+        recovered_files: list[dict] = []
+        warnings: list[str] = []
+        total_bytes = 0
+        out_zip_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory() as tmp_dir, zipfile.ZipFile(out_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for off in offsets:
+                if len(recovered_files) >= max_files:
+                    warnings.append(f"Reached max_files cap ({max_files}); remaining files were skipped.")
+                    break
+                part_dir = Path(tmp_dir) / f"offset_{off}"
+                part_dir.mkdir(parents=True, exist_ok=True)
+                args = ["tsk_recover", "-o", str(off), str(path), str(part_dir)] if off > 0 else ["tsk_recover", str(path), str(part_dir)]
+                rc, _, stderr = safe_run(args, timeout=180)
+                if rc != 0:
+                    warnings.append(f"tsk_recover at sector {off} returned {rc}: {stderr.decode('utf-8', errors='replace').strip()[:200]}")
+                    continue
+
+                for root_dir, _dirs, files in os.walk(part_dir, followlinks=False):
+                    for fname in sorted(files):
+                        if len(recovered_files) >= max_files:
+                            break
+                        fpath = Path(root_dir) / fname
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
+                        size = fpath.stat().st_size
+                        if size > max_bytes_per_file:
+                            warnings.append(f"Skipped {fname} ({size} bytes > {max_bytes_per_file} limit).")
+                            continue
+                        rel = fpath.relative_to(part_dir).as_posix()
+                        arcname = f"offset_{off}/{rel}" if len(offsets) > 1 else rel
+                        sha = hashlib.sha256()
+                        head = bytearray()
+                        with fpath.open("rb") as src:
+                            while chunk := src.read(1024 * 1024):
+                                if len(head) < 64:
+                                    head.extend(chunk[: 64 - len(head)])
+                                sha.update(chunk)
+                        digest = sha.hexdigest()
+                        sig = detect_signature(bytes(head))
+                        zf.write(fpath, arcname=arcname)
+                        total_bytes += size
+                        recovered_files.append({
+                            "name": arcname,
+                            "offset_sector": off,
+                            "size_bytes": size,
+                            "sha256": digest,
+                            "signature": sig,
+                        })
+
+            manifest = {
+                "evidence_id": evidence_id,
+                "tool": "tsk_recover",
+                "mode": "unallocated_deleted_only",
+                "offsets_scanned": offsets,
+                "recovered_count": len(recovered_files),
+                "total_bytes": total_bytes,
+                "files": recovered_files,
+                "warnings": warnings,
+            }
+            zf.writestr("recovery_manifest.json", json.dumps(manifest, indent=2))
+
+        os.chmod(out_zip_path, 0o440)
+        zip_sha = hashlib.sha256()
+        with out_zip_path.open("rb") as zfh:
+            while chunk := zfh.read(1024 * 1024):
+                zip_sha.update(chunk)
+        return {
+            "recovered_count": len(recovered_files),
+            "total_bytes": total_bytes,
+            "zip_size_bytes": out_zip_path.stat().st_size,
+            "zip_sha256": zip_sha.hexdigest(),
+            "offsets_scanned": offsets,
+            "files": recovered_files,
+            "warnings": warnings,
+        }

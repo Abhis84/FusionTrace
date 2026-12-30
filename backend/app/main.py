@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -30,6 +30,7 @@ from .schemas import (
 from .security import create_download_ticket, create_token, hash_password, read_download_ticket, read_token, verify_password
 from .evidence_jobs import get_job, recover_interrupted_jobs, start_verify_job
 from .evidence_service import CHUNK_SIZE, custody_event, hash_file, safe_filename, storage_root, validate_extension, validate_header, verify_custody
+from .local_drives import browse_directory, discover_external_drives, grant_access, hash_in_place, is_path_authorized, list_grants, mount_external_partition, revoke_access, scan_mounted_drive_forensics, unmount_external_partition
 from .forensics import get_engine, list_engine_statuses
 from .forensics.base import has_binary
 from .forensics.runner import start_analysis_job
@@ -91,7 +92,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Skipped-Count", "X-Skipped-Files"],
 )
 bearer = HTTPBearer(auto_error=False)
 CASE_STATUSES = {"New", "In Progress", "Under Analysis", "Review Required", "Completed", "Archived"}
@@ -415,6 +416,12 @@ async def stream_file(path: Path, filename: str, media_type: str, headers: dict[
 def evidence_path(ref: str | None):
     if not ref:
         raise HTTPException(status_code=404, detail="Evidence object is unavailable")
+    if ref.startswith("localref://"):
+        raw = ref.removeprefix("localref://")
+        path = Path(raw).resolve()
+        if not is_path_authorized(None, path, allow_any_user=True):
+            raise HTTPException(status_code=403, detail="External drive access grant is inactive. Re-grant access in Evidence Vault.")
+        return path
     root = storage_root()
     path = (root / ref).resolve()
     if not path.is_relative_to(root):
@@ -430,7 +437,17 @@ def evidence_output(item: Evidence) -> dict:
 
 
 @app.post("/api/v1/cases/{case_id}/evidence", status_code=201)
-async def import_evidence(case_id: str, files: list[UploadFile] = File(...), source_info: str = Form(default=""), acquired_at: str | None = Form(default=None), relative_paths: list[str] = Form(default=[]), db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> list[dict]:
+async def import_evidence(
+    case_id: str,
+    response: Response,
+    files: list[UploadFile] = File(...),
+    source_info: str = Form(default=""),
+    acquired_at: str | None = Form(default=None),
+    relative_paths: list[str] = Form(default=[]),
+    skip_unsupported: bool = Form(default=False),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[dict]:
     case = require_case(db, case_id, user)
     if not files:
         raise HTTPException(422, "At least one file is required")
@@ -438,11 +455,18 @@ async def import_evidence(case_id: str, files: list[UploadFile] = File(...), sou
     root = storage_root()
     created: list[Evidence] = []
     created_dirs: list = []
+    skipped_files: list[str] = []
     try:
         for index, upload in enumerate(files):
-            filename = safe_filename(upload.filename or "")
-            # Reject unsupported extensions before allocating storage or streaming bytes to disk.
-            validate_extension(filename)
+            try:
+                filename = safe_filename(upload.filename or "")
+                validate_extension(filename)
+            except HTTPException as exc:
+                if skip_unsupported and exc.status_code in {415, 422}:
+                    skipped_files.append(upload.filename or "(unnamed)")
+                    upload.file.close()
+                    continue
+                raise
             evidence_id = str(uuid4())
             directory = root / case.id / evidence_id
             directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -458,7 +482,16 @@ async def import_evidence(case_id: str, files: list[UploadFile] = File(...), sou
                         if len(head) < 65536:
                             head.extend(chunk[:65536 - len(head)])
                         sha256.update(chunk); sha512.update(chunk); output.write(chunk)
-                evidence_type = validate_header(filename, bytes(head))
+                try:
+                    evidence_type = validate_header(filename, bytes(head))
+                except HTTPException as exc:
+                    if skip_unsupported and exc.status_code == 415:
+                        skipped_files.append(filename)
+                        temp_path.unlink(missing_ok=True)
+                        shutil.rmtree(directory, ignore_errors=True)
+                        created_dirs.remove(directory)
+                        continue
+                    raise
                 final_path = directory / "original"
                 os.replace(temp_path, final_path)
                 os.chmod(final_path, 0o440)
@@ -487,6 +520,9 @@ async def import_evidence(case_id: str, files: list[UploadFile] = File(...), sou
             finally:
                 upload.file.close()
         db.commit()
+        if skipped_files:
+            response.headers["X-Skipped-Count"] = str(len(skipped_files))
+            response.headers["X-Skipped-Files"] = quote(", ".join(skipped_files[:20]))
         return [evidence_output(item) for item in created]
     except Exception:
         db.rollback()
@@ -530,6 +566,8 @@ async def verify_evidence(evidence_id: str, target: str = Query(default="origina
     if not item:
         raise HTTPException(404, "Evidence not found")
     case = require_case(db, item.case_id, user)
+    if item.evidence_type == "external_drive" and target == "original":
+        raise HTTPException(422, "External drive directory references cannot be single-file hashed. Re-run HDD Forensics in place instead.")
     ref = item.working_copy_ref if target == "working_copy" else item.storage_ref
     path = evidence_path(ref)
     if not path.is_file():
@@ -553,6 +591,8 @@ async def verify_evidence_async(evidence_id: str, target: str = Query(default="o
     if not item:
         raise HTTPException(404, "Evidence not found")
     require_case(db, item.case_id, user)
+    if item.evidence_type == "external_drive" and target == "original":
+        raise HTTPException(422, "External drive directory references cannot be single-file hashed. Re-run HDD Forensics in place instead.")
     ref = item.working_copy_ref if target == "working_copy" else item.storage_ref
     path = evidence_path(ref)
     if not path.is_file():
@@ -593,6 +633,8 @@ async def create_working_copy(evidence_id: str, db: Session = Depends(get_db), u
     if not item:
         raise HTTPException(404, "Evidence not found")
     case = require_case(db, item.case_id, user)
+    if item.evidence_type == "external_drive":
+        raise HTTPException(422, "Working copies are created for individual evidence files, not external drive directory references.")
     source = evidence_path(item.storage_ref)
     if not source.is_file():
         raise HTTPException(410, "Stored original is missing")
@@ -734,6 +776,8 @@ async def download_evidence(
     else:
         user = await get_current_user(credentials, db)
     case = require_case(db, item.case_id, user)
+    if item.evidence_type == "external_drive" and not working_copy:
+        raise HTTPException(422, "External drive directory references cannot be downloaded as a single file.")
     path = evidence_path(item.working_copy_ref if working_copy else item.storage_ref)
     if not path.is_file():
         raise HTTPException(410, "Requested evidence object is unavailable")
@@ -888,6 +932,72 @@ async def get_forensic_job_raw(job_id: str, db: Session = Depends(get_db), user:
     return JSONResponse(content=json.loads(path.read_text(encoding="utf-8")), headers={"Content-Disposition": f"attachment; filename=\"{job.engine}-{job.id[:8]}-raw.json\"", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
+@app.post("/api/v1/forensics/disk/{evidence_id}/recover", status_code=201)
+async def recover_disk_deleted_files(
+    evidence_id: str,
+    offset: int | None = Query(default=None, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    item = db.get(Evidence, evidence_id)
+    if not item:
+        raise HTTPException(404, "Evidence not found")
+    case = require_case(db, item.case_id, user)
+    if item.evidence_type == "external_drive":
+        raise HTTPException(422, "Deleted-file carving requires a RAW/E01 disk image file, not a mounted filesystem reference.")
+    adapter = get_engine("disk")
+    if not adapter:
+        raise HTTPException(503, "Disk engine unavailable")
+    source_ref = item.working_copy_ref or item.storage_ref
+    source_path = evidence_path(source_ref)
+    recovery_id = str(uuid4())
+    root = storage_root()
+    out_zip = (root / case.id / item.id / "recovered" / recovery_id / "recovered.zip").resolve()
+    if not out_zip.is_relative_to(root):
+        raise HTTPException(400, "Invalid recovery output path")
+    try:
+        result = adapter.recover_deleted_files(source_path, item.id, out_zip, offset=offset)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    custody_event(db, item, user.id, "evidence.deleted_files_recovered", {
+        "recovery_id": recovery_id,
+        "recovered_count": result["recovered_count"],
+        "zip_sha256": result["zip_sha256"],
+        "source_mode": "working_copy" if item.working_copy_ref else "original_readonly",
+    })
+    add_audit(db, "evidence.deleted_files_recovered", user, case, "evidence", item.id, {"recovery_id": recovery_id, "recovered_count": result["recovered_count"]})
+    db.commit()
+    return {
+        "recovery_id": recovery_id,
+        "evidence_id": item.id,
+        "download_url": f"/api/v1/forensics/disk/{item.id}/recovered/{recovery_id}/download",
+        **result,
+    }
+
+
+@app.get("/api/v1/forensics/disk/{evidence_id}/recovered/{recovery_id}/download")
+async def download_recovered_zip(
+    evidence_id: str,
+    recovery_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    item = db.get(Evidence, evidence_id)
+    if not item:
+        raise HTTPException(404, "Evidence not found")
+    case = require_case(db, item.case_id, user)
+    safe_rid = str(recovery_id).replace("/", "").replace("\\", "").replace("..", "")
+    zip_path = evidence_path(f"{case.id}/{item.id}/recovered/{safe_rid}/recovered.zip")
+    if not zip_path.is_file():
+        raise HTTPException(404, "Recovered archive not found")
+    custody_event(db, item, user.id, "evidence.exported", {"target": "recovered_deleted_files_zip", "recovery_id": safe_rid})
+    add_audit(db, "evidence.exported", user, case, "evidence", item.id, {"recovery_id": safe_rid})
+    db.commit()
+    return await stream_file(zip_path, f"recovered-{item.id[:8]}-{safe_rid[:8]}.zip", "application/zip")
+
+
 def _artifact_query(user: User, case_id: str | None, evidence_id: str | None, job_id: str | None, source_type: str | None, artifact_type: str | None, q: str):
     query = select(Artifact).join(Case, Artifact.case_id == Case.id)
     if user.role != "administrator":
@@ -1018,13 +1128,13 @@ async def list_ml_models(db: Session = Depends(get_db), _: User = Depends(get_cu
 @app.post("/api/v1/ml/datasets/evaluate-csv")
 async def evaluate_external_csv(
     file: UploadFile = File(...),
-    schema: str = Form(default="auto"),
+    csv_schema: str = Form(default="auto", alias="schema"),
     folds: int = Form(default=5),
     _: User = Depends(get_current_user),
 ) -> dict:
     raw_bytes = await file.read(16 * 1024 * 1024)
     try:
-        rows, labels, mode, notes = parse_labeled_csv(raw_bytes.decode("utf-8", errors="replace"), schema=schema)
+        rows, labels, mode, notes = parse_labeled_csv(raw_bytes.decode("utf-8", errors="replace"), schema=csv_schema)
         cv = cross_validate_rf(rows, labels, k=max(2, min(folds, 10)))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -1522,3 +1632,254 @@ async def download_report(report_id: str, db: Session = Depends(get_db), user: U
     add_audit(db, "report.downloaded", user, case, "forensic_report", rep.id)
     db.commit()
     return await stream_file(path, f"{case.case_number}-forensic-report-{rep.id[:8]}.pdf", "application/pdf")
+
+
+# Local External Drives: consent-gated read-only in-place discovery, browsing, hashing, and zero-copy registration.
+@app.get("/api/v1/local-drives")
+async def get_local_drives(user: User = Depends(get_current_user)) -> dict:
+    return {"drives": discover_external_drives(), "grants": list_grants(user.id)}
+
+
+@app.post("/api/v1/local-drives/mount")
+async def mount_local_drive(payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    device = str(payload.get("device") or "").strip()
+    if not device:
+        raise HTTPException(422, "device path is required")
+    try:
+        res = mount_external_partition(device)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    add_audit(db, "local_drive.mounted_readonly", user, object_type="local_drive", details={"device": device, "mountpoint": res.get("mountpoint")})
+    db.commit()
+    return res
+
+
+@app.post("/api/v1/local-drives/unmount")
+async def unmount_local_drive(payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    device = str(payload.get("device") or "").strip()
+    if not device:
+        raise HTTPException(422, "device path is required")
+    try:
+        res = unmount_external_partition(device)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    add_audit(db, "local_drive.unmounted", user, object_type="local_drive", details={"device": device})
+    db.commit()
+    return res
+
+
+@app.post("/api/v1/local-drives/grant")
+async def grant_local_drive(payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    target = str(payload.get("path") or "").strip()
+    label = str(payload.get("label") or "").strip()
+    if not target:
+        raise HTTPException(422, "Drive/folder path is required")
+    try:
+        grant = grant_access(user.id, target, label=label)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    add_audit(db, "local_drive.access_granted", user, object_type="local_drive", details={"root_path": grant["root_path"]})
+    db.commit()
+    return grant
+
+
+@app.post("/api/v1/local-drives/revoke")
+async def revoke_local_drive(payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    target = str(payload.get("path") or "").strip()
+    removed = revoke_access(user.id, target) if target else False
+    add_audit(db, "local_drive.access_revoked", user, object_type="local_drive", details={"path": target, "removed": removed})
+    db.commit()
+    return {"revoked": removed}
+
+
+@app.get("/api/v1/local-drives/browse")
+async def browse_local_drive(root_path: str, subpath: str = "", user: User = Depends(get_current_user)) -> dict:
+    try:
+        return browse_directory(user.id, root_path, subpath)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/local-drives/hash")
+async def hash_local_drive_file(payload: dict, user: User = Depends(get_current_user)) -> dict:
+    file_path = str(payload.get("file_path") or "").strip()
+    if not file_path:
+        raise HTTPException(422, "file_path is required")
+    try:
+        return hash_in_place(user.id, file_path)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/local-drives/register", status_code=201)
+async def register_local_drive_evidence(payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    case_id = str(payload.get("case_id") or "").strip()
+    file_path = str(payload.get("file_path") or "").strip()
+    if not case_id or not file_path:
+        raise HTTPException(422, "case_id and file_path are required")
+    case = require_case(db, case_id, user)
+    target = Path(file_path).expanduser().resolve()
+    if not is_path_authorized(user.id, target):
+        raise HTTPException(403, "Access not granted for this external drive path.")
+    if not target.is_file():
+        raise HTTPException(422, "Target is not a regular file.")
+    filename = safe_filename(target.name)
+    with target.open("rb", buffering=0) as fh:
+        head = fh.read(65536)
+    evidence_type = validate_header(filename, head)
+    size, sha256_hex, sha512_hex = hash_file(target)
+    ev = Evidence(
+        id=str(uuid4()),
+        case_id=case.id,
+        original_filename=filename,
+        evidence_type=evidence_type,
+        size_bytes=size,
+        sha256=sha256_hex,
+        sha512=sha512_hex,
+        storage_ref=f"localref://{target}",
+        verification_status="Verified",
+        analysis_status="Not analyzed",
+        source_info=f"External drive (no upload): {target}",
+        uploaded_by=user.id,
+    )
+    db.add(ev)
+    db.flush()
+    custody_event(db, ev, user.id, "evidence.received", {"mode": "zero_copy_local_ref", "path": str(target), "size_bytes": size})
+    custody_event(db, ev, user.id, "evidence.imported", {"sha256": sha256_hex, "sha512": sha512_hex, "uploaded": False})
+    add_audit(db, "evidence.registered_local", user, case, "evidence", ev.id, {"path": str(target), "size_bytes": size})
+    db.commit()
+    return {**evidence_output(ev), "uploaded": False, "zero_copy": True}
+
+
+@app.post("/api/v1/local-drives/analyze", status_code=201)
+async def analyze_local_drive(payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+    case_id = str(payload.get("case_id") or "").strip()
+    root_path = str(payload.get("root_path") or "").strip()
+    try:
+        max_files = max(1, min(int(payload.get("max_files") or 1000), 5000))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, "max_files must be an integer between 1 and 5000") from exc
+    if not case_id or not root_path:
+        raise HTTPException(422, "case_id and root_path are required")
+    case = require_case(db, case_id, user)
+    root = Path(root_path).expanduser().resolve()
+    if not is_path_authorized(user.id, root):
+        raise HTTPException(403, "Access not granted for this external drive. Click 'Allow Access' first.")
+    if not root.is_dir():
+        raise HTTPException(422, "Target drive path is not a directory.")
+
+    storage_ref = f"localref://{root}"
+    ev = db.scalar(select(Evidence).where(Evidence.case_id == case.id, Evidence.storage_ref == storage_ref))
+    if not ev:
+        label = safe_filename(root.name or "external-drive")
+        ref_hash = hashlib.sha256(storage_ref.encode("utf-8")).hexdigest()
+        ref_hash512 = hashlib.sha512(storage_ref.encode("utf-8")).hexdigest()
+        ev = Evidence(
+            id=str(uuid4()),
+            case_id=case.id,
+            original_filename=label,
+            evidence_type="external_drive",
+            size_bytes=0,
+            sha256=ref_hash,
+            sha512=ref_hash512,
+            storage_ref=storage_ref,
+            verification_status="Reference only",
+            analysis_status="Analyzing",
+            source_info=f"External drive (in-place, no upload): {root}",
+            uploaded_by=user.id,
+        )
+        db.add(ev)
+        db.flush()
+        custody_event(db, ev, user.id, "evidence.received", {"mode": "zero_copy_local_drive", "path": str(root)})
+
+    now = datetime.now(timezone.utc)
+    job = AnalysisJob(
+        id=str(uuid4()),
+        case_id=case.id,
+        evidence_id=ev.id,
+        engine="disk",
+        status="running",
+        progress=10,
+        stage="Scanning external drive in place (read-only)",
+        parameters={"root_path": str(root), "max_files": max_files, "source_mode": "external_drive_readonly_no_upload"},
+        requested_by=user.id,
+        started_at=now,
+    )
+    db.add(job)
+    db.flush()
+    custody_event(db, ev, user.id, "analysis.initiated", {"job_id": job.id, "engine": "disk", "mode": "external_drive_readonly_no_upload", "path": str(root)})
+    db.commit()
+
+    try:
+        res = scan_mounted_drive_forensics(user.id, str(root), case.id, ev.id, max_files=max_files)
+    except PermissionError as exc:
+        job.status = "failed"
+        job.error = str(exc)
+        job.completed_at = datetime.now(timezone.utc)
+        ev.analysis_status = "Failed"
+        db.commit()
+        raise HTTPException(403, str(exc)) from exc
+    except Exception as exc:
+        job.status = "failed"
+        job.error = str(exc)
+        job.completed_at = datetime.now(timezone.utc)
+        ev.analysis_status = "Failed"
+        db.commit()
+        raise HTTPException(500, f"HDD forensic scan failed: {exc}") from exc
+
+    for rec in res["artifacts"]:
+        db.add(Artifact(
+            id=rec.id,
+            case_id=rec.case_id,
+            evidence_id=rec.evidence_id,
+            job_id=job.id,
+            artifact_type=rec.artifact_type,
+            source_type=rec.source_type,
+            timestamp=rec.timestamp,
+            original_timestamp=rec.original_timestamp,
+            normalized_utc_timestamp=rec.normalized_utc_timestamp,
+            file_path=rec.file_path,
+            hash_value=rec.hash_value,
+            process_id=rec.process_id,
+            ip_address=rec.ip_address,
+            extraction_tool=rec.extraction_tool,
+            extraction_method=rec.extraction_method,
+            source_reference=rec.source_reference,
+            raw_metadata=rec.raw_metadata,
+        ))
+
+    ev.size_bytes = int(res["summary"]["total_bytes"])
+    ev.analysis_status = "Analyzed"
+    job.status = "completed"
+    job.progress = 100
+    job.stage = "HDD forensic scan complete"
+    job.summary = res["summary"]
+    job.warnings = res["warnings"]
+    job.completed_at = datetime.now(timezone.utc)
+    custody_event(db, ev, user.id, "analysis.completed", {
+        "job_id": job.id,
+        "engine": "disk",
+        "files_scanned": res["summary"]["files_scanned"],
+        "suspicious_files": res["summary"]["suspicious_files"],
+        "artifacts_created": len(res["artifacts"]),
+        "uploaded": False,
+    })
+    add_audit(db, "hdd_forensics.completed", user, case, "analysis_job", job.id, {"evidence_id": ev.id, **res["summary"]})
+    db.commit()
+    return {
+        "job_id": job.id,
+        "evidence_id": ev.id,
+        "summary": res["summary"],
+        "artifacts_created": len(res["artifacts"]),
+        "warnings": res["warnings"],
+    }

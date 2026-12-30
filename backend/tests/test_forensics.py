@@ -127,6 +127,22 @@ def test_disk_engine_with_sleuthkit_ext2_fixture(tmp_path):
     assert any(a.artifact_type == "deleted_file" and "removed.txt" in (a.file_path or "") for a in result.artifacts)
     assert all(a.evidence_id == "ev-1" and a.source_reference for a in result.artifacts)
 
+    # Also verify real deleted-file recovery via tsk_recover into ZIP archive.
+    if shutil.which("tsk_recover"):
+        import json
+        out_zip = tmp_path / "recovered.zip"
+        rec = adapter.recover_deleted_files(img, "ev-1", out_zip)
+        assert rec["recovered_count"] >= 1, rec
+        assert out_zip.is_file()
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = zf.namelist()
+            assert "recovery_manifest.json" in names
+            manifest = json.loads(zf.read("recovery_manifest.json").decode("utf-8"))
+            assert manifest["recovered_count"] == rec["recovered_count"]
+            matched = [n for n in names if "removed.txt" in n]
+            assert matched, f"Expected removed.txt in recovered zip, got {names}"
+            assert zf.read(matched[0]) == b"deleted synthetic note\n"
+
 
 def test_network_engine_with_tshark_pcap_fixture(tmp_path):
     if not shutil.which("tshark"):

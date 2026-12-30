@@ -157,6 +157,27 @@ class MemoryForensicsAdapter(ForensicAdapter):
                     ))
         return artifacts
 
+    @staticmethod
+    def _clean_vol_error(stderr_text: str) -> str:
+        """Strip Volatility banner and progress lines so the actual error is readable."""
+        useful: list[str] = []
+        for raw in stderr_text.replace("\r", "\n").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(("Volatility 3 Framework", "Progress:")):
+                continue
+            useful.append(line)
+        cleaned = " | ".join(useful) if useful else stderr_text.strip()
+        return cleaned[:420]
+
+    @staticmethod
+    def _symbol_dir_args() -> list[str]:
+        sym_dir = Path(__file__).resolve().parents[2] / ".tools" / "vol_symbols"
+        if sym_dir.is_dir():
+            return ["-s", str(sym_dir)]
+        return []
+
     def analyze(
         self,
         case_id: str,
@@ -172,30 +193,49 @@ class MemoryForensicsAdapter(ForensicAdapter):
         if not cli:
             raise RuntimeError(f"Volatility 3 is not installed on this host. {self.install_hint}")
 
-        requested = parameters.get("plugins") or [
-            "windows.info", "windows.pslist", "windows.pstree", "windows.cmdline", "windows.netscan", "banners.Banners"
-        ]
-        plugins = [p for p in requested if p in ALLOWED_PLUGINS]
+        explicit_plugins = parameters.get("plugins")
+        if explicit_plugins:
+            plugins = [p for p in explicit_plugins if p in ALLOWED_PLUGINS]
+        else:
+            plugins = ["banners.Banners", "windows.info", "windows.pslist", "windows.pstree", "windows.cmdline", "windows.netscan"]
         if not plugins:
             raise ValueError(f"No allowlisted Volatility 3 plugins selected. Allowed: {', '.join(ALLOWED_PLUGINS)}")
 
         artifacts: list[ArtifactRecord] = []
         plugin_runs: list[dict] = []
         warnings: list[str] = []
-        raw: dict = {"evidence_filename": filename, "plugins": {}}
+        raw: dict = {"evidence_filename": filename, "plugins": {}, "detected_os": "unknown"}
+        sym_args = self._symbol_dir_args()
+        windows_reqs_failed = False
 
-        for idx, plugin in enumerate(plugins):
+        idx = 0
+        while idx < len(plugins):
+            plugin = plugins[idx]
+            idx += 1
+
+            # Avoid firing 4+ redundant failing Windows plugins after windows.info already failed requirements.
+            if windows_reqs_failed and plugin.startswith("windows."):
+                plugin_runs.append({
+                    "plugin_name": plugin,
+                    "version": deps["version"],
+                    "execution_status": "skipped",
+                    "output_rows": 0,
+                    "error": "Skipped because no valid Windows kernel/PDB symbols were detected in this image.",
+                })
+                continue
+
             if progress:
-                progress(10 + int((idx / len(plugins)) * 80), f"Running Volatility plugin {plugin}")
-            rc, stdout, stderr = safe_run([cli, "-r", "json", "-f", str(path), plugin], timeout=180)
+                progress(10 + int((idx / max(len(plugins), 1)) * 80), f"Running Volatility plugin {plugin}")
+            rc, stdout, stderr = safe_run([cli, *sym_args, "-r", "json", "-f", str(path), plugin], timeout=180)
             out_text = stdout.decode("utf-8", errors="replace")
             err_text = stderr.decode("utf-8", errors="replace").strip()
+            clean_err = self._clean_vol_error(err_text)
             run_record = {
                 "plugin_name": plugin,
                 "version": deps["version"],
                 "execution_status": "completed" if rc == 0 else "failed",
                 "output_rows": 0,
-                "error": err_text[:1000] if rc != 0 else None,
+                "error": clean_err if rc != 0 else None,
             }
             if rc == 0 and out_text.strip():
                 try:
@@ -204,18 +244,36 @@ class MemoryForensicsAdapter(ForensicAdapter):
                         run_record["output_rows"] = len(parsed)
                         raw["plugins"][plugin] = parsed[:500]
                         artifacts.extend(self.parse_plugin_json(plugin, parsed, case_id, evidence_id, deps["version"]))
+                        # Auto-switch to Linux plugins when no explicit list was given and a Linux banner is found.
+                        if not explicit_plugins and plugin == "banners.Banners":
+                            banner_text = " ".join(str(r.get("Banner", "")) for r in parsed).lower()
+                            if "linux version" in banner_text:
+                                raw["detected_os"] = "linux"
+                                plugins = ["banners.Banners", "linux.pslist", "linux.pstree", "linux.bash"]
+                                idx = 1
                 except json.JSONDecodeError as exc:
                     run_record["execution_status"] = "parse_error"
                     run_record["error"] = f"Invalid JSON output: {exc}"
                     warnings.append(f"Plugin {plugin} returned non-JSON output.")
             elif rc != 0:
-                warnings.append(f"Plugin {plugin} did not succeed for this image: {err_text[:160]}")
+                if plugin.startswith("windows.") and "unable to validate the plugin requirements" in clean_err.lower():
+                    windows_reqs_failed = True
+                    warnings.append(
+                        f"Volatility 3 could not find a compatible Windows kernel/symbol table in '{filename}' "
+                        f"({clean_err}). Remaining Windows plugins were skipped. "
+                        "Common causes: (1) file is not a valid Windows memory dump (or is Linux/macOS/truncated/synthetic), "
+                        "(2) matching PDB/ISF symbol tables are missing or offline (place ISF symbols in backend/.tools/vol_symbols/)."
+                    )
+                else:
+                    warnings.append(f"Plugin {plugin} failed: {clean_err}")
             plugin_runs.append(run_record)
 
         summary = {
-            "plugins_executed": len(plugin_runs),
+            "detected_os": raw["detected_os"],
+            "plugins_executed": sum(1 for r in plugin_runs if r["execution_status"] != "skipped"),
             "plugins_succeeded": sum(1 for r in plugin_runs if r["execution_status"] == "completed"),
-            "plugins_failed": sum(1 for r in plugin_runs if r["execution_status"] != "completed"),
+            "plugins_failed": sum(1 for r in plugin_runs if r["execution_status"] in {"failed", "parse_error"}),
+            "plugins_skipped": sum(1 for r in plugin_runs if r["execution_status"] == "skipped"),
             "suspicious_processes": sum(1 for a in artifacts if a.artifact_type == "suspicious_process"),
             "total_artifacts": len(artifacts),
         }

@@ -15,14 +15,23 @@ from .base import EngineResult, ForensicAdapter
 
 
 def _resolve_analysis_source(evidence: Evidence) -> tuple[Path, str]:
-    """Use the controlled working copy when present; otherwise read-only original."""
+    """Use the controlled working copy when present; otherwise read-only original or authorized localref://."""
     root = storage_root()
     if evidence.working_copy_ref:
         wc = (root / evidence.working_copy_ref).resolve()
         if wc.is_relative_to(root) and wc.is_file():
             return wc, "working_copy"
-    orig = (root / (evidence.storage_ref or "")).resolve()
-    if not evidence.storage_ref or not orig.is_relative_to(root) or not orig.is_file():
+    ref = evidence.storage_ref or ""
+    if ref.startswith("localref://"):
+        from ..local_drives import is_path_authorized
+        ext_path = Path(ref.removeprefix("localref://")).resolve()
+        if not is_path_authorized(None, ext_path, allow_any_user=True):
+            raise PermissionError("External drive access grant is inactive. Re-grant access in Evidence Vault.")
+        if not ext_path.is_file():
+            raise FileNotFoundError("Referenced external drive file is missing or is a directory")
+        return ext_path, "external_drive_readonly"
+    orig = (root / ref).resolve()
+    if not ref or not orig.is_relative_to(root) or not orig.is_file():
         raise FileNotFoundError("Stored evidence file is missing")
     return orig, "original_readonly"
 
